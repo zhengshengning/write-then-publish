@@ -1435,6 +1435,10 @@ function articleBackgroundCss(value) {
 // 内置主题在 src/article-themes.js；本机另有 markdown-nice 主题包（GPL-3.0，由 scripts/import-mdnice-themes.mjs
 // 生成，线上不加载），id 加 mdnice- 前缀，渲染时在主题下面垫一层它的 basic 样式，和 markdown-nice 一致。
 const CODEMIRROR_CDN = "https://cdn.jsdelivr.net/npm/codemirror@5.65.21";
+// 长文公式用 MathJax 转成 SVG：公众号能直接粘贴 SVG，不依赖样式表和字体。
+const MATHJAX_CDN = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js";
+const articleMathCache = new Map();
+let mathJaxLoading = null;
 let articleThemeLibraryCache = null;
 let articleCustomTheme = null;
 let scopedArticleCssCache = { source: null, scale: 1, css: "" };
@@ -4274,6 +4278,10 @@ function folderDraftEmbeds(markdown) {
     const reference = (match[1] || match[2] || "").trim();
     if (!embeds.has(reference)) embeds.set(reference, match[0]);
   }
+  for (const match of text.matchAll(htmlImageTagPattern())) {
+    const reference = htmlImageTagSource(match[0]);
+    if (reference && !embeds.has(reference)) embeds.set(reference, match[0]);
+  }
   return embeds;
 }
 
@@ -4282,6 +4290,7 @@ function folderDraftEmbedParts(embed) {
   const text = String(embed || "");
   const wiki = /^!\[\[([^\]\n]+)\]\]$/.exec(text);
   if (wiki) return { reference: wiki[1].split("|")[0].trim(), video: "" };
+  if (isHtmlImageBlock(text)) return { reference: htmlImageTagSource(text), video: "" };
   const match = /^!\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"live:([^"\n]+)")?[^)]*\)$/.exec(text);
   return match ? { reference: (match[1] || match[2] || "").trim(), video: (match[3] || "").trim() } : { reference: "", video: "" };
 }
@@ -7694,6 +7703,44 @@ function normalizeObsidianImagePath(value) {
     .toLowerCase();
 }
 
+/** 博客导出的 Markdown 常直接写 HTML 图片：<img src="…" alt="…" />，和 ![](…) 一样按 src 对图。 */
+function htmlImageTagPattern(flags = "gi") {
+  return new RegExp(String.raw`<img\b(?:[^>"']|"[^"]*"|'[^']*')*>`, flags);
+}
+
+function htmlImageTagSource(tag) {
+  return htmlImageTagAttribute(tag, "src");
+}
+
+function htmlImageTagAttribute(tag, name) {
+  const match = new RegExp(String.raw`\s${name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`, "i").exec(String(tag || ""));
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : "";
+}
+
+/** 标签里的属性值是 HTML 写法，&amp; 之类要先还原，再交给 escapeAttribute，免得转义两次。 */
+function decodeHtmlAttribute(value) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+  return String(value || "").replace(/&(#x[\da-f]+|#\d+|\w+);/gi, (whole, entity) => {
+    if (entity[0] !== "#") return named[entity.toLowerCase()] ?? whole;
+    const code = entity[1].toLowerCase() === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+    return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  });
+}
+
+/** <img> 对不上本地图片时直接按 src 加载；只放行网页地址、相对路径和图片 data URL。 */
+function htmlImageLinkSource(tag) {
+  const source = decodeHtmlAttribute(htmlImageTagSource(tag));
+  const scheme = /^([a-z][\w+.-]*):/i.exec(source)?.[1].toLowerCase();
+  if (!scheme) return source;
+  if (scheme === "http" || scheme === "https") return source;
+  return /^data:image\//i.test(source) ? source : "";
+}
+
+function isHtmlImageBlock(line) {
+  const text = String(line || "");
+  return new RegExp(`^${htmlImageTagPattern("").source}$`, "i").test(text) && Boolean(htmlImageTagSource(text));
+}
+
 function imageReferenceKeys(reference) {
   const path = normalizeObsidianImagePath(reference);
   if (!path) return [];
@@ -7741,12 +7788,18 @@ function convertObsidianImageReferences(markdown, images) {
   content = content.replace(/!\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g, (whole, wrappedPath, plainPath) => {
     return replaceReference(whole, wrappedPath || plainPath);
   });
+  content = content.replace(htmlImageTagPattern(), (whole) => {
+    const reference = htmlImageTagSource(whole);
+    return reference ? replaceReference(whole, reference) : whole;
+  });
   return { content, matched, unresolved: Array.from(unresolved) };
 }
 
 function countMarkdownImageReferences(markdown) {
   const text = String(markdown || "");
-  return (text.match(/!\[\[[^\]\n]+\]\]/g) || []).length + (text.match(/!\[[^\]\n]*\]\([^)]*\)/g) || []).length;
+  return (text.match(/!\[\[[^\]\n]+\]\]/g) || []).length
+    + (text.match(/!\[[^\]\n]*\]\([^)]*\)/g) || []).length
+    + (text.match(htmlImageTagPattern()) || []).filter(htmlImageTagSource).length;
 }
 
 function openObsidianVaultDatabase() {
@@ -8070,6 +8123,9 @@ function extractMarkdownImageReferences(markdown) {
   }
   for (const match of text.matchAll(/!\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g)) {
     references.add((match[1] || match[2] || "").trim());
+  }
+  for (const match of text.matchAll(htmlImageTagPattern())) {
+    references.add(htmlImageTagSource(match[0]));
   }
   return Array.from(references).filter(Boolean);
 }
@@ -8856,13 +8912,15 @@ function resolveMarkdownImageBlock(line, imageLookup) {
 
   const markdown = line.match(/^!\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)$/);
   if (markdown) return resolveObsidianImageReference(markdown[1] || markdown[2], imageLookup).id || null;
+  if (isHtmlImageBlock(line)) return resolveObsidianImageReference(htmlImageTagSource(line), imageLookup).id || null;
   return null;
 }
 
 function isMarkdownImageBlock(line) {
   return /^\[\[image:[\w-]+\]\]$/.test(line)
     || /^!\[\[[^\]\n]+\]\]$/.test(line)
-    || /^!\[[^\]\n]*\]\((?:<[^>]+>|[^\s)]+)(?:\s+[^)]*)?\)$/.test(line);
+    || /^!\[[^\]\n]*\]\((?:<[^>]+>|[^\s)]+)(?:\s+[^)]*)?\)$/.test(line)
+    || isHtmlImageBlock(line);
 }
 
 function collectMultilineUnderlineMarkers(text) {
@@ -9241,6 +9299,14 @@ function parseInline(text, baseStart = 0) {
       continue;
     }
 
+    // $…$ 行内公式整体作为一个 token，里面的 * [ 不再当排版标记。长文渲染成公式，图文仍显示原文。
+    const mathMatch = matchInlineMath(text, i);
+    if (mathMatch) {
+      tokens.push({ text: mathMatch[0], math: mathMatch[1], sourceStart: baseStart + i, sourceEnd: baseStart + i + mathMatch[0].length });
+      i += mathMatch[0].length;
+      continue;
+    }
+
     // [文字](链接)：从 Obsidian 等处粘贴过来的超链接，此前会把方括号和整条
     // URL 原样显示出来。这里解析成文字，链接留给长文的 <a> 用。
     const linkMatch = text.slice(i).match(/^\[([^\[\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\)/);
@@ -9335,12 +9401,26 @@ function parseInline(text, baseStart = 0) {
     const nextMarkers = ["[[image:", "[", "{{underline:", "{{size:", "{{color:", "{{bg:", "***", "**", "*"]
       .map((marker) => text.indexOf(marker, i + 1))
       .filter((index) => index !== -1);
+    // 只在真能认成公式的 $ 处断开，行内代码里的 $ 不切开 token，免得代码的反引号被拆散。
+    for (let dollar = text.indexOf("$", i + 1); dollar !== -1; dollar = text.indexOf("$", dollar + 1)) {
+      if (matchInlineMath(text, dollar)) {
+        nextMarkers.push(dollar);
+        break;
+      }
+    }
     const next = nextMarkers.length ? Math.min(...nextMarkers) : text.length;
     tokens.push({ text: text.slice(i, next), sourceStart: baseStart + i, sourceEnd: baseStart + next });
     i = next;
   }
 
   return tokens.filter((token) => token.type === "image" || token.text?.length > 0);
+}
+
+// 和 Pandoc 一样要求 $ 内侧紧挨非空白、收尾 $ 后不跟数字，免得 “$5 和 $10” 被误认；\$ 和行内代码里的 $ 不算。
+function matchInlineMath(text, index) {
+  if (text[index] !== "$" || text[index - 1] === "\\" || text[index - 1] === "$") return null;
+  if (text.slice(0, index).split("`").length % 2 === 0) return null;
+  return text.slice(index).match(/^\$(?=[^\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?!\d)/);
 }
 
 function styleForBlock(type, settings) {
@@ -10317,6 +10397,7 @@ function renderArticlePreview(settings) {
   article.style.setProperty("--card-font-size", String(settings.fontSize || DEFAULT_CARD_FONT_SIZE));
   article.innerHTML = markdownToArticleHtml(settings.content, settings.images, settings);
   hydrateArticleLiveMedia(article, settings.images);
+  hydrateArticleLinkImages(article);
   els.pages.append(article);
 
   const wordCount = settings.content.replace(/\s/g, "").length;
@@ -10346,6 +10427,7 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
   let code = [];
   let codeLang = "";
   let inCode = false;
+  let math = null;
 
   const renderSourceRange = (start, end) => renderArticleInlineTokens(
     parseInlineSourceRange(normalized, start, end, multilineUnderlines),
@@ -10371,6 +10453,11 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
     if (!code.length) return;
     html.push(renderArticleCodeBlock(code.join("\n"), codeLang, articleMacCode));
     code = [];
+  };
+  const flushMath = () => {
+    if (math === null) return;
+    if (math.join("").trim()) html.push(`<section class="article-math-block">${renderArticleMath(math.join("\n"), true)}</section>`);
+    math = null;
   };
 
   const flushTable = (header, rows) => {
@@ -10399,6 +10486,29 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
     }
     if (inCode) {
       code.push(line);
+      continue;
+    }
+    // $$ 独占一行包住的块公式，也认 $$ … $$ 写在同一行
+    if (math !== null) {
+      if (trimmed.endsWith("$$")) {
+        math.push(trimmed.slice(0, -2));
+        flushMath();
+      } else {
+        math.push(line);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("$$")) {
+      flushParagraph();
+      flushList();
+      const rest = trimmed.slice(2);
+      math = [];
+      if (rest.endsWith("$$")) {
+        math.push(rest.slice(0, -2));
+        flushMath();
+      } else {
+        math.push(rest);
+      }
       continue;
     }
     if (!trimmed) {
@@ -10437,6 +10547,15 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
         );
       } else if (image?.src) {
         html.push(`<figure><img src="${escapeAttribute(articleImageSrc(image))}" alt="${escapeAttribute(image.name || "图片")}" /></figure>`);
+      } else if (isHtmlImageBlock(trimmed)) {
+        // 没导入对应文件的 <img>：按原链接加载，加载失败由 hydrateArticleLinkImages 换成“图片无法加载”
+        const source = htmlImageLinkSource(trimmed);
+        const alt = decodeHtmlAttribute(htmlImageTagAttribute(trimmed, "alt")) || "图片";
+        html.push(
+          source
+            ? `<figure><img src="${escapeAttribute(source)}" alt="${escapeAttribute(alt)}" referrerpolicy="no-referrer" data-link-image /></figure>`
+            : brokenArticleImageHtml(htmlImageTagSource(trimmed)),
+        );
       }
       continue;
     }
@@ -10476,6 +10595,7 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
   flushList();
   flushQuote();
   flushCode();
+  flushMath();
   return html.length ? html.join("") : '<p class="article-empty">在左侧输入 Markdown，右侧会生成长文预览。</p>';
 }
 
@@ -10636,7 +10756,9 @@ function renderArticleInline(text) {
 function renderArticleInlineTokens(tokens) {
   return tokens
     .map((token) => {
-      let inner = escapeHtml(token.text).replace(/`([^`]+)`/g, "<code>$1</code>");
+      let inner = token.math
+        ? `<span class="article-math-inline">${renderArticleMath(token.math, false)}</span>`
+        : escapeHtml(token.text).replace(/`([^`]+)`/g, "<code>$1</code>");
       if (token.bold) inner = `<strong>${inner}</strong>`;
       if (token.italic) inner = `<em>${inner}</em>`;
       if (token.link) {
@@ -10672,6 +10794,48 @@ function renderArticleInlineTokens(tokens) {
 
 function escapeAttribute(value) {
   return escapeHtml(value).replace(/`/g, "&#96;");
+}
+
+// ---------- 长文公式：第一次遇到公式时才从 CDN 加载 MathJax，加载完重新渲染一次 ----------
+function loadMathJax() {
+  mathJaxLoading ||= (async () => {
+    window.MathJax = {
+      // \text{chunk\_size} 里的 \_ 要 textmacros 才认
+      loader: { load: ["[tex]/textmacros"] },
+      tex: { packages: { "[+]": ["textmacros"] } },
+      // 每个公式自带字形路径，复制到公众号后不依赖页面里共享的字形定义
+      svg: { fontCache: "none" },
+      startup: { typeset: false },
+    };
+    await loadArticleEditorAsset(MATHJAX_CDN);
+    await window.MathJax.startup.promise;
+    requestRender();
+  })().catch((error) => {
+    console.warn("MathJax 加载失败，公式按原文显示", error);
+    els.status.textContent = "公式组件加载失败，公式暂按原文显示，请检查网络后刷新页面。";
+  });
+  return mathJaxLoading;
+}
+
+function renderArticleMath(tex, display) {
+  const source = String(tex || "").trim();
+  if (!window.MathJax?.tex2svg) {
+    loadMathJax();
+    return `<span class="article-math-source">${escapeHtml(display ? `$$${source}$$` : `$${source}$`)}</span>`;
+  }
+  const key = `${display ? "block" : "inline"}:${source}`;
+  if (!articleMathCache.has(key)) {
+    // 边打字边渲染会留下很多半截公式，攒多了整个清掉。
+    if (articleMathCache.size > 300) articleMathCache.clear();
+    let svg = "";
+    try {
+      svg = window.MathJax.tex2svg(source, { display }).querySelector("svg")?.outerHTML || "";
+    } catch (error) {
+      console.warn("公式渲染失败", source, error);
+    }
+    articleMathCache.set(key, svg || `<span class="article-math-source">${escapeHtml(source)}</span>`);
+  }
+  return articleMathCache.get(key);
 }
 
 function createLivePreviewVideo(image, imageId, className) {
@@ -10755,6 +10919,22 @@ function articleImageSrc(image) {
   return cached?.key === articleCropKey(image) ? cached.src : image.src;
 }
 
+function brokenArticleImageHtml(source) {
+  const link = source ? `<span class="article-image-broken-link">${escapeHtml(source)}</span>` : "";
+  return `<figure class="article-image-broken" role="img" aria-label="图片无法加载"><span class="article-image-broken-title">图片无法加载</span>${link}</figure>`;
+}
+
+/** 按链接加载的 <img> 读不到时换成占位框，提示作者换图；复制到公众号时会去掉占位框。 */
+function hydrateArticleLinkImages(article) {
+  article.querySelectorAll("img[data-link-image]").forEach((image) => {
+    image.addEventListener("error", () => {
+      const template = document.createElement("template");
+      template.innerHTML = brokenArticleImageHtml(image.getAttribute("src"));
+      image.closest("figure")?.replaceWith(template.content);
+    }, { once: true });
+  });
+}
+
 function hydrateArticleLiveMedia(article, images) {
   article.querySelectorAll("[data-live-image-id]").forEach((figure) => {
     const imageId = figure.dataset.liveImageId;
@@ -10772,6 +10952,12 @@ function hydrateArticleLiveMedia(article, images) {
     const image = figure.querySelector("img");
     if (!image) return;
     figure.classList.add("article-image-figure");
+    // 只写 viewBox、没写宽高的 SVG 没有固有宽度，figure 收缩到图片宽度时会缩成 0，这种图改成铺满正文宽度。
+    const fitIntrinsicWidth = () => {
+      if (image.naturalWidth && !image.getBoundingClientRect().width) figure.classList.add("is-fluid");
+    };
+    if (image.complete) fitIntrinsicWidth();
+    else image.addEventListener("load", fitIntrinsicWidth, { once: true });
     const actions = document.createElement("div");
     actions.className = "article-live-actions";
     actions.append(buildArticleCopyImageButton(image));
@@ -10964,6 +11150,8 @@ function copyComputedWechatStyles(source, target, rules) {
   const styles = [...wechatInlineStyles(window.getComputedStyle(source)), ...declaredWechatStyles(rules, source)];
   if (source.tagName === "IMG") {
     styles.push("display:block", "max-width:100%", "height:auto");
+    // 没有固有宽度的 SVG 在公众号里也要写明铺满，否则按默认 300×150 显示。
+    if (source.closest(".is-fluid")) styles.push("width:100%");
     target.removeAttribute("width");
     target.removeAttribute("height");
   }
@@ -11026,13 +11214,15 @@ function serializeArticleForWechat() {
 
   const rules = wechatDeclaredRules();
   const clone = article.cloneNode(true);
-  const sourceNodes = [article, ...article.querySelectorAll("*")];
-  const cloneNodes = [clone, ...clone.querySelectorAll("*")];
+  // 公式 SVG 靠自身属性排版，不套主题样式，也省得给成百上千个字形路径逐个算样式。
+  const styled = (node) => !(node instanceof SVGElement);
+  const sourceNodes = [article, ...article.querySelectorAll("*")].filter(styled);
+  const cloneNodes = [clone, ...clone.querySelectorAll("*")].filter(styled);
   sourceNodes.forEach((source, index) => copyComputedWechatStyles(source, cloneNodes[index], rules));
   sourceNodes.forEach((source, index) => {
     const target = cloneNodes[index];
     // 主题隐藏的元素（如标题的 .prefix）公众号会照样显示，直接删掉。
-    if (source.matches?.("video, .article-live-badge, .article-live-actions") || window.getComputedStyle(source).display === "none") {
+    if (source.matches?.("video, .article-live-badge, .article-live-actions, .article-image-broken") || window.getComputedStyle(source).display === "none") {
       target.remove();
       return;
     }
@@ -14792,8 +14982,8 @@ function normalizeArticleExportColors(clonedDocument) {
 
 function renderArticleCanvas(article) {
   return window.html2canvas(article, {
-    // 编辑/导出按钮只是预览里的操作入口，不该被印进长图。
-    ignoreElements: (node) => node.classList?.contains("article-live-actions"),
+    // 编辑/导出按钮只是预览里的操作入口，不该被印进长图；读不到的图片占位框也一样。
+    ignoreElements: (node) => node.classList?.contains("article-live-actions") || node.classList?.contains("article-image-broken"),
     // 导出副本里将 color-mix() 计算出的 color(srgb …) 转成 rgba，
     // 避免 html2canvas 1.x 在新版浏览器中报“不支持 color()”。
     onclone: normalizeArticleExportColors,

@@ -3043,6 +3043,14 @@ body.export-busy {
   max-width: 100%;
 }
 
+.article-preview .article-image-figure.is-fluid {
+  width: auto;
+}
+
+.article-preview .article-image-figure.is-fluid img {
+  width: 100%;
+}
+
 .article-live-action {
   display: grid;
   place-items: center;
@@ -3076,6 +3084,46 @@ body.export-busy {
 
 .article-table-wrap {
   overflow-x: auto;
+}
+
+/* 块公式居中，太宽时横向滚动；MathJax 还没加载好时先显示原文。 */
+.article-math-block {
+  margin: 1em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.article-math-source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  white-space: pre-wrap;
+}
+
+/* <img> 链接读不到时的占位框，只在预览里提示，复制和导出时去掉。 */
+.article-preview .article-image-broken {
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+  margin: 1em 0;
+  padding: 24px 16px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.article-image-broken-title {
+  font-weight: 600;
+}
+
+.article-image-broken-link {
+  max-width: 100%;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .article-empty {
