@@ -206,6 +206,7 @@ const els = {
   workspace: $(".workspace"),
   content: $("#contentInput"),
   pages: $("#pages"),
+  previewPanel: $("#previewPanel"),
   pageCount: $("#pageCount"),
   draftTitle: $("#draftTitleInput"),
   status: $("#statusText"),
@@ -684,6 +685,8 @@ const cropper = {
 let imageEditDrag = null;
 let previewImageDrag = null;
 let previewImageSelection = null;
+// 长文预览和编辑框互相跟着滚：anchors 是预览顶层元素和它在原文中的位置，editorTops 是这些位置在编辑框里的高度。
+let articleScrollSync = { anchors: [], editorTops: null, editorWidth: 0, source: "", intentUntil: 0, dragging: false, frame: 0 };
 let wechatCoverData = "";
 let wechatServiceReady = false;
 let wechatSyncing = false;
@@ -6264,6 +6267,11 @@ const TEXTAREA_MIRROR_STYLE_PROPS = [
 // 返回 textarea 中第 index 个字符所在行顶部相对内容顶部的偏移（与 scrollTop 同一坐标系），
 // 按实际折行计算，长段落自动换行时也准确。
 function measureTextareaOffsetTop(textarea, index) {
+  return measureTextareaOffsetTops(textarea, [index])[0];
+}
+
+// 一次排版量出多个位置，indices 需从小到大。
+function measureTextareaOffsetTops(textarea, indices) {
   const mirror = ensureSelectionMirror();
   const cs = window.getComputedStyle(textarea);
   for (const prop of TEXTAREA_MIRROR_STYLE_PROPS) mirror.style[prop] = cs[prop];
@@ -6275,12 +6283,20 @@ function measureTextareaOffsetTop(textarea, index) {
   mirror.style.borderLeftWidth = "0";
   mirror.style.width = `${textarea.clientWidth}px`;
   mirror.style.height = "auto";
-  const marker = document.createElement("span");
-  marker.textContent = "\u200b";
-  mirror.replaceChildren(document.createTextNode(textarea.value.slice(0, index)), marker);
-  const top = marker.offsetTop;
+  const markers = [];
+  const nodes = [];
+  let last = 0;
+  indices.forEach((index) => {
+    const marker = document.createElement("span");
+    marker.textContent = "\u200b";
+    nodes.push(document.createTextNode(textarea.value.slice(last, index)), marker);
+    markers.push(marker);
+    last = index;
+  });
+  mirror.replaceChildren(...nodes);
+  const tops = markers.map((marker) => marker.offsetTop);
   mirror.replaceChildren();
-  return top;
+  return tops;
 }
 
 function measureSelectionInTextarea(textarea) {
@@ -10395,7 +10411,9 @@ function renderArticlePreview(settings) {
   article.className = "article-preview";
   article.style.setProperty("--article-underline-gap", `${UNDERLINE_GAP}px`);
   article.style.setProperty("--card-font-size", String(settings.fontSize || DEFAULT_CARD_FONT_SIZE));
-  article.innerHTML = markdownToArticleHtml(settings.content, settings.images, settings);
+  const { html, sourceStarts } = markdownToArticleBlocks(settings.content, settings.images, settings);
+  article.innerHTML = html;
+  setArticleScrollAnchors(article, sourceStarts);
   hydrateArticleLiveMedia(article, settings.images);
   hydrateArticleLinkImages(article);
   els.pages.append(article);
@@ -10409,7 +10427,12 @@ function renderArticlePreview(settings) {
 
 // 输出结构和 markdown-nice 一致，它的主题才能直接套用：标题里有 .prefix/.content/.suffix 三个 span，
 // 列表项包一层 section，代码块是 pre.custom > code.hljs。
-function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } = {}) {
+function markdownToArticleHtml(markdown, images = {}, options = {}) {
+  return markdownToArticleBlocks(markdown, images, options).html;
+}
+
+// sourceStarts[i] 是 html 里第 i 个顶层元素在原文中的起始字符位置，预览滚动时据此对齐编辑框。
+function markdownToArticleBlocks(markdown, images = {}, { articleMacCode = true } = {}) {
   const normalized = String(markdown || "").replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
   const lineOffsets = [];
@@ -10421,13 +10444,20 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
   const multilineUnderlines = collectMultilineUnderlineMarkers(normalized);
   const imageLookup = buildImageReferenceLookup(images);
   const html = [];
+  const sourceStarts = [];
+  const pushBlock = (start, markup) => {
+    html.push(markup);
+    sourceStarts.push(start);
+  };
   let paragraph = [];
   let list = [];
   let quote = [];
   let code = [];
   let codeLang = "";
+  let codeStart = 0;
   let inCode = false;
   let math = null;
+  let mathStart = 0;
 
   const renderSourceRange = (start, end) => renderArticleInlineTokens(
     parseInlineSourceRange(normalized, start, end, multilineUnderlines),
@@ -10435,33 +10465,33 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
 
   const flushParagraph = () => {
     if (!paragraph.length) return;
-    html.push(`<p>${renderSourceRange(paragraph[0].start, paragraph[paragraph.length - 1].end)}</p>`);
+    pushBlock(paragraph[0].start, `<p>${renderSourceRange(paragraph[0].start, paragraph[paragraph.length - 1].end)}</p>`);
     paragraph = [];
   };
   const flushList = () => {
     if (!list.length) return;
-    html.push(`<ul>${list.map((item) => `<li><section>${renderSourceRange(item.start, item.end)}</section></li>`).join("")}</ul>`);
+    pushBlock(list[0].start, `<ul>${list.map((item) => `<li><section>${renderSourceRange(item.start, item.end)}</section></li>`).join("")}</ul>`);
     list = [];
   };
   // 连续的 > 行合成一个 blockquote，行与行之间保留换行
   const flushQuote = () => {
     if (!quote.length) return;
-    html.push(`<blockquote><p>${quote.map((item) => renderSourceRange(item.start, item.end)).join("<br>")}</p></blockquote>`);
+    pushBlock(quote[0].start, `<blockquote><p>${quote.map((item) => renderSourceRange(item.start, item.end)).join("<br>")}</p></blockquote>`);
     quote = [];
   };
   const flushCode = () => {
     if (!code.length) return;
-    html.push(renderArticleCodeBlock(code.join("\n"), codeLang, articleMacCode));
+    pushBlock(codeStart, renderArticleCodeBlock(code.join("\n"), codeLang, articleMacCode));
     code = [];
   };
   const flushMath = () => {
     if (math === null) return;
-    if (math.join("").trim()) html.push(`<section class="article-math-block">${renderArticleMath(math.join("\n"), true)}</section>`);
+    if (math.join("").trim()) pushBlock(mathStart, `<section class="article-math-block">${renderArticleMath(math.join("\n"), true)}</section>`);
     math = null;
   };
 
-  const flushTable = (header, rows) => {
-    html.push(`<div class="article-table-wrap"><table><thead><tr>${header.map((cell) => `<th>${renderArticleInline(cell)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${header.map((_, index) => `<td>${renderArticleInline(row[index] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+  const flushTable = (start, header, rows) => {
+    pushBlock(start, `<div class="article-table-wrap"><table><thead><tr>${header.map((cell) => `<th>${renderArticleInline(cell)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${header.map((_, index) => `<td>${renderArticleInline(row[index] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
   };
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -10480,6 +10510,7 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
         flushParagraph();
         flushList();
         inCode = true;
+        codeStart = trimmedStart;
         codeLang = trimmed.slice(3).trim().split(/\s+/)[0].toLowerCase();
       }
       continue;
@@ -10503,6 +10534,7 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
       flushList();
       const rest = trimmed.slice(2);
       math = [];
+      mathStart = trimmedStart;
       if (rest.endsWith("$$")) {
         math.push(rest.slice(0, -2));
         flushMath();
@@ -10529,7 +10561,7 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
         rows.push(row);
         rowIndex += 1;
       }
-      flushTable(header, rows);
+      flushTable(trimmedStart, header, rows);
       index = rowIndex - 1;
       continue;
     }
@@ -10540,18 +10572,20 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
       flushList();
       const image = images[imageId];
       if (image?.src && image.kind === "live") {
-        html.push(
+        pushBlock(
+          trimmedStart,
           `<figure class="article-live-figure" data-live-image-id="${escapeAttribute(imageId)}">` +
           `<div class="article-live-stage"><img src="${escapeAttribute(image.src)}" alt="${escapeAttribute(image.name || "实况图片")}" /></div>` +
           `</figure>`,
         );
       } else if (image?.src) {
-        html.push(`<figure><img src="${escapeAttribute(articleImageSrc(image))}" alt="${escapeAttribute(image.name || "图片")}" /></figure>`);
+        pushBlock(trimmedStart, `<figure><img src="${escapeAttribute(articleImageSrc(image))}" alt="${escapeAttribute(image.name || "图片")}" /></figure>`);
       } else if (isHtmlImageBlock(trimmed)) {
         // 没导入对应文件的 <img>：按原链接加载，加载失败由 hydrateArticleLinkImages 换成“图片无法加载”
         const source = htmlImageLinkSource(trimmed);
         const alt = decodeHtmlAttribute(htmlImageTagAttribute(trimmed, "alt")) || "图片";
-        html.push(
+        pushBlock(
+          trimmedStart,
           source
             ? `<figure><img src="${escapeAttribute(source)}" alt="${escapeAttribute(alt)}" referrerpolicy="no-referrer" data-link-image /></figure>`
             : brokenArticleImageHtml(htmlImageTagSource(trimmed)),
@@ -10566,7 +10600,8 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
       flushList();
       const level = heading[1].length;
       const contentStart = trimmedStart + heading[0].length - heading[2].length;
-      html.push(
+      pushBlock(
+        trimmedStart,
         `<h${level}><span class="prefix"></span><span class="content">${renderSourceRange(contentStart, trimmedEnd)}</span>` +
         `<span class="suffix"></span></h${level}>`,
       );
@@ -10596,7 +10631,10 @@ function markdownToArticleHtml(markdown, images = {}, { articleMacCode = true } 
   flushQuote();
   flushCode();
   flushMath();
-  return html.length ? html.join("") : '<p class="article-empty">在左侧输入 Markdown，右侧会生成长文预览。</p>';
+  return {
+    html: html.length ? html.join("") : '<p class="article-empty">在左侧输入 Markdown，右侧会生成长文预览。</p>',
+    sourceStarts,
+  };
 }
 
 const ARTICLE_CODE_QUOTED = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`;
@@ -13511,6 +13549,79 @@ function scrollTextareaToRange(start, end = start, { onlyIfHidden = false } = {}
   textarea.scrollTop = Math.max(0, top - offset);
 }
 
+// 原文位置不是递增的块（列表后紧跟段落时段落先输出）丢掉，剩下的才能按顺序插值。
+function setArticleScrollAnchors(article, sourceStarts) {
+  const blocks = Array.from(article.children);
+  const anchors = [];
+  if (blocks.length === sourceStarts.length) {
+    blocks.forEach((element, index) => {
+      const start = sourceStarts[index];
+      if (!anchors.length || start > anchors[anchors.length - 1].start) anchors.push({ element, start });
+    });
+  }
+  articleScrollSync.anchors = anchors;
+  articleScrollSync.editorTops = null;
+}
+
+// 只跟随用户主动滚动的一侧：source 记下用户正在滚哪边，另一侧被带着滚时不再反过来同步；
+// 重新渲染、图片加载、打字时光标带动的滚动都不算，免得两边互相拉扯。
+function markArticleScrollIntent(source) {
+  articleScrollSync.source = source;
+  articleScrollSync.intentUntil = performance.now() + 800;
+}
+
+function handleArticleScroll(source) {
+  const now = performance.now();
+  if (articleScrollSync.source !== source) return;
+  if (!articleScrollSync.dragging && now > articleScrollSync.intentUntil) return;
+  // 触控板和触摸的惯性滚动没有新的输入事件，滚动没停就继续算用户在滚。
+  articleScrollSync.intentUntil = Math.max(articleScrollSync.intentUntil, now + 150);
+  if (articleScrollSync.frame) return;
+  articleScrollSync.frame = requestAnimationFrame(() => {
+    articleScrollSync.frame = 0;
+    syncArticleScroll(source);
+  });
+}
+
+// 预览和编辑框的滚动位置按各块的对应关系分段线性插值，两头分别对齐顶部和底部。
+function syncArticleScroll(source) {
+  const panel = els.previewPanel;
+  const textarea = els.content;
+  const { anchors } = articleScrollSync;
+  if (state.appMode !== "article" || !panel || !anchors.length) return;
+  const previewMax = panel.scrollHeight - panel.clientHeight;
+  const editorMax = textarea.scrollHeight - textarea.clientHeight;
+  if (previewMax <= 0 || editorMax <= 0) return;
+  if (!articleScrollSync.editorTops || articleScrollSync.editorWidth !== textarea.clientWidth) {
+    articleScrollSync.editorTops = measureTextareaOffsetTops(textarea, anchors.map((anchor) => anchor.start));
+    articleScrollSync.editorWidth = textarea.clientWidth;
+  }
+  const panelTop = panel.getBoundingClientRect().top - panel.scrollTop;
+  const topInset = panel.querySelector(".preview-topbar")?.offsetHeight || 0;
+  const editorInset = Number.parseFloat(getComputedStyle(textarea).paddingTop) || 0;
+  const points = [{ preview: 0, editor: 0 }];
+  anchors.forEach(({ element }, index) => {
+    if (!element.isConnected) return;
+    const preview = element.getBoundingClientRect().top - panelTop - topInset;
+    const editor = articleScrollSync.editorTops[index] - editorInset;
+    const previous = points[points.length - 1];
+    if (preview > previous.preview && preview < previewMax && editor > previous.editor && editor < editorMax) {
+      points.push({ preview, editor });
+    }
+  });
+  points.push({ preview: previewMax, editor: editorMax });
+  const [fromKey, toKey] = source === "editor" ? ["editor", "preview"] : ["preview", "editor"];
+  const current = Math.min(source === "editor" ? textarea.scrollTop : panel.scrollTop, source === "editor" ? editorMax : previewMax);
+  let segment = 1;
+  while (segment < points.length - 1 && points[segment][fromKey] < current) segment += 1;
+  const from = points[segment - 1];
+  const to = points[segment];
+  const ratio = (current - from[fromKey]) / (to[fromKey] - from[fromKey]);
+  const target = from[toKey] + ratio * (to[toKey] - from[toKey]);
+  if (source === "editor") panel.scrollTop = target;
+  else textarea.scrollTop = target;
+}
+
 function setPreviewImageAlign(event) {
   event.preventDefault();
   event.stopPropagation();
@@ -15718,6 +15829,24 @@ function bindEvents() {
     hideSelectionToolbar();
   });
   els.content.addEventListener("scroll", hideSelectionToolbar);
+  // 编辑框不监听 keydown：打字时光标带动的滚动不该拖着预览走。
+  [[els.previewPanel, "preview", ["wheel", "touchmove", "keydown"]], [els.content, "editor", ["wheel", "touchmove"]]].forEach(([target, source, types]) => {
+    if (!target) return;
+    types.forEach((type) => {
+      target.addEventListener(type, () => markArticleScrollIntent(source), { passive: true });
+    });
+    // 拖滚动条没有 wheel 事件，按住期间都算用户在滚。
+    target.addEventListener("pointerdown", () => {
+      articleScrollSync.source = source;
+      articleScrollSync.dragging = true;
+    });
+    target.addEventListener("scroll", () => handleArticleScroll(source), { passive: true });
+  });
+  ["pointerup", "pointercancel"].forEach((type) => {
+    window.addEventListener(type, () => {
+      articleScrollSync.dragging = false;
+    });
+  });
   els.selectionColorBtn?.addEventListener("mousedown", keepTextareaSelection);
   els.selectionBgColorBtn?.addEventListener("mousedown", keepTextareaSelection);
   els.selectionUnderlineBtn?.addEventListener("mousedown", keepTextareaSelection);
