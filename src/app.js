@@ -9303,6 +9303,14 @@ function parseInline(text, baseStart = 0) {
   let i = 0;
 
   while (i < text.length) {
+    // `行内代码` 整体作为一个 token，里面的 [ * $ {{ 不再当排版标记，否则 token 被切开，渲染时配不上反引号。
+    const codeMatch = text.slice(i).match(/^`[^`]+`/);
+    if (codeMatch) {
+      tokens.push({ text: codeMatch[0], sourceStart: baseStart + i, sourceEnd: baseStart + i + codeMatch[0].length });
+      i += codeMatch[0].length;
+      continue;
+    }
+
     const imageMatch = text.slice(i).match(/^\[\[image:([\w-]+)\]\]/);
     if (imageMatch) {
       tokens.push({
@@ -9414,7 +9422,7 @@ function parseInline(text, baseStart = 0) {
       }
     }
 
-    const nextMarkers = ["[[image:", "[", "{{underline:", "{{size:", "{{color:", "{{bg:", "***", "**", "*"]
+    const nextMarkers = ["`", "[[image:", "[", "{{underline:", "{{size:", "{{color:", "{{bg:", "***", "**", "*"]
       .map((marker) => text.indexOf(marker, i + 1))
       .filter((index) => index !== -1);
     // 只在真能认成公式的 $ 处断开，行内代码里的 $ 不切开 token，免得代码的反引号被拆散。
@@ -11238,7 +11246,7 @@ function wechatPseudoElement(source, pseudo, rules) {
   return span;
 }
 
-function serializeArticleForWechat() {
+function wechatArticlePreview() {
   let article = els.pages.querySelector(".article-preview");
   if (!article || state.appMode !== "article") {
     state.appMode = "article";
@@ -11249,7 +11257,39 @@ function serializeArticleForWechat() {
   if (!article || !readForm().content.trim()) {
     throw new Error("长文内容为空，请先输入正文。");
   }
+  return article;
+}
 
+function isSvgImageSource(src) {
+  return /^data:image\/svg\+xml[;,]/i.test(src) || /\.svg(?:[?#]|$)/i.test(src);
+}
+
+/**
+ * 公众号不收 SVG 图片（粘贴后上传失败，草稿接口也只认 PNG/JPG/WebP/GIF），
+ * 按预览里的显示尺寸以 2 倍分辨率画成 PNG。返回 预览 <img> → PNG data URL；
+ * 跨域读不出像素等画不出来的图不放进去，保留原图。
+ */
+async function rasterizeWechatSvgImages(article) {
+  const pngs = new Map();
+  const images = Array.from(article.querySelectorAll("img")).filter((image) => isSvgImageSource(image.getAttribute("src") || ""));
+  await Promise.all(images.map(async (image) => {
+    try {
+      const source = await loadImage(image.currentSrc || image.src);
+      const rect = image.getBoundingClientRect();
+      const width = rect.width || source.naturalWidth || 640;
+      const height = rect.height || (source.naturalWidth ? width * source.naturalHeight / source.naturalWidth : width / 2);
+      const scale = Math.max(2, Math.min(window.devicePixelRatio || 1, 3));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+      pngs.set(image, canvas.toDataURL("image/png"));
+    } catch {}
+  }));
+  return pngs;
+}
+
+function serializeArticleForWechat(article = wechatArticlePreview(), imageSources = new Map()) {
   const rules = wechatDeclaredRules();
   const clone = article.cloneNode(true);
   // 公式 SVG 靠自身属性排版，不套主题样式，也省得给成百上千个字形路径逐个算样式。
@@ -11264,6 +11304,7 @@ function serializeArticleForWechat() {
       target.remove();
       return;
     }
+    if (imageSources.has(source)) target.setAttribute("src", imageSources.get(source));
     if (WECHAT_VOID_TAGS.has(source.tagName)) return;
     const before = wechatPseudoElement(source, "before", rules);
     const after = wechatPseudoElement(source, "after", rules);
@@ -11304,12 +11345,14 @@ function serializeArticleForWechat() {
   };
 }
 
+/** html 可以是还在生成的 Promise：直接交给 ClipboardItem，Safari 才认这次点击的授权。 */
 async function writeRichClipboard(html, text) {
   if (navigator.clipboard?.write && window.ClipboardItem) {
     try {
+      const htmlBlob = (value) => new Blob([value], { type: "text/html" });
       await navigator.clipboard.write([
         new window.ClipboardItem({
-          "text/html": new Blob([html], { type: "text/html" }),
+          "text/html": typeof html === "string" ? htmlBlob(html) : Promise.resolve(html).then(htmlBlob),
           "text/plain": new Blob([text], { type: "text/plain" }),
         }),
       ]);
@@ -11321,7 +11364,7 @@ async function writeRichClipboard(html, text) {
   holder.contentEditable = "true";
   holder.style.position = "fixed";
   holder.style.left = "-10000px";
-  holder.innerHTML = html;
+  holder.innerHTML = await html;
   document.body.append(holder);
   const range = document.createRange();
   range.selectNodeContents(holder);
@@ -11336,9 +11379,15 @@ async function writeRichClipboard(html, text) {
 
 async function copyArticleToWechat() {
   try {
-    const serialized = serializeArticleForWechat();
-    await writeRichClipboard(serialized.html, serialized.text);
-    els.status.textContent = "已复制公众号富文本，可直接粘贴到公众号编辑器";
+    const article = wechatArticlePreview();
+    const hasSvg = Array.from(article.querySelectorAll("img")).some((image) => isSvgImageSource(image.getAttribute("src") || ""));
+    const html = hasSvg
+      ? rasterizeWechatSvgImages(article).then((pngs) => serializeArticleForWechat(article, pngs).html)
+      : serializeArticleForWechat(article).html;
+    await writeRichClipboard(html, article.innerText.trim());
+    els.status.textContent = hasSvg
+      ? "已复制公众号富文本（SVG 图已转成 PNG），可直接粘贴到公众号编辑器"
+      : "已复制公众号富文本，可直接粘贴到公众号编辑器";
   } catch (error) {
     els.status.textContent = error?.message || "复制失败，请允许浏览器访问剪贴板。";
   }
@@ -11655,7 +11704,8 @@ async function syncArticleToWechatDraft() {
   if (wechatSyncing) return;
   let serialized;
   try {
-    serialized = serializeArticleForWechat();
+    const article = wechatArticlePreview();
+    serialized = serializeArticleForWechat(article, await rasterizeWechatSvgImages(article));
   } catch (error) {
     setWechatServiceMessage(error?.message || "长文内容无法同步。", "error");
     return;
@@ -15316,7 +15366,7 @@ function printDocumentTitle() {
   return title || "write-then-publish";
 }
 
-const PRINT_HEADER_RIGHT = "草帽路飞";
+const PRINT_HEADER_RIGHT = "AIInfraGuide";
 const PRINT_FOOTER_LEFT = "@草帽路飞的AIInfra进阶训练营";
 // 页边框不能合并选择器，每个框都要单独写一遍样式。
 const PRINT_MARGIN_BOX_STYLE = 'font: 9pt Inter, -apple-system, "PingFang SC", sans-serif; color: #6b7280;';
@@ -15354,7 +15404,7 @@ function articlePrintBackgroundCss(article) {
   ].join("; ");
 }
 
-function articlePrintContent(article, title, date, marginBoxes) {
+function articlePrintContent(article, title, marginBoxes) {
   const background = articlePrintBackgroundCss(article);
   const stylesheets = [...document.querySelectorAll('link[rel="stylesheet"]')]
     .map((link) => `<link rel="stylesheet" href="${escapeHtml(link.href)}">`)
@@ -15368,7 +15418,7 @@ function articlePrintContent(article, title, date, marginBoxes) {
     @page {
       margin: 18mm 16mm;
       @top-left { content: ${cssStringLiteral(title)}; ${PRINT_MARGIN_BOX_STYLE} }
-      @top-right { content: ${cssStringLiteral(date)}; ${PRINT_MARGIN_BOX_STYLE} }
+      @top-right { content: ${cssStringLiteral(PRINT_HEADER_RIGHT)}; ${PRINT_MARGIN_BOX_STYLE} }
       @bottom-left { content: ${cssStringLiteral(PRINT_FOOTER_LEFT)}; ${PRINT_MARGIN_BOX_STYLE} }
       @bottom-right { content: counter(page) "/" counter(pages); ${PRINT_MARGIN_BOX_STYLE} }
     }`
@@ -15459,7 +15509,7 @@ function printBlockUnits(block) {
 }
 
 /** 手动分页：把正文逐块放进固定高度的 A4 页面，放不下就换页，长块拆开续到下一页，每页带上页眉页脚。 */
-function paginateArticleForPrint(doc, title, date) {
+function paginateArticleForPrint(doc, title) {
   const source = doc.querySelector(".article-preview");
   const pages = [];
   let body = null;
@@ -15468,7 +15518,7 @@ function paginateArticleForPrint(doc, title, date) {
     page.className = "print-page";
     const head = doc.createElement("header");
     head.className = "print-page-head";
-    head.append(Object.assign(doc.createElement("span"), { textContent: title }), Object.assign(doc.createElement("span"), { textContent: date }));
+    head.append(Object.assign(doc.createElement("span"), { textContent: title }), Object.assign(doc.createElement("span"), { textContent: PRINT_HEADER_RIGHT }));
     const foot = doc.createElement("footer");
     foot.className = "print-page-foot";
     const pageNumber = doc.createElement("span");
@@ -15598,10 +15648,9 @@ async function downloadPdf() {
   try {
     els.status.textContent = "正在准备打印页面...";
     const title = printDocumentTitle();
-    const date = formatCardDate(new Date());
     const marginBoxes = isArticle && articlePrintUsesMarginBoxes(article);
     const paged = isArticle && !marginBoxes;
-    const content = isArticle ? articlePrintContent(article, title, date, marginBoxes) : await cardPrintContent(objectUrls);
+    const content = isArticle ? articlePrintContent(article, title, marginBoxes) : await cardPrintContent(objectUrls);
     frame.setAttribute("aria-hidden", "true");
     frame.tabIndex = -1;
     frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;";
@@ -15615,7 +15664,7 @@ async function downloadPdf() {
     await Promise.all([...printWindow.document.images].map((image) => image.decode().catch(() => {})));
     // 分页要量高度，必须等字体和图片都就绪；分页后图片是复制出来的新节点，再等一次解码。
     if (paged) {
-      paginateArticleForPrint(printWindow.document, title, date);
+      paginateArticleForPrint(printWindow.document, title);
       await Promise.all([...printWindow.document.images].map((image) => image.decode().catch(() => {})));
     }
     printWindow.addEventListener("afterprint", () => window.setTimeout(cleanup, 0), { once: true });
